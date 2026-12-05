@@ -1,0 +1,124 @@
+/**
+ * Plannotator session gateway: one port, many sessions.
+ *
+ * Instead of every review/annotate session binding its own port and publishing
+ * its own tailscale mapping, sessions stay on loopback and register themselves
+ * in ~/.plannotator/sessions/<pid>.json (which plannotator already writes).
+ * This gateway reads that registry and proxies
+ *
+ *   http://<gateway>:<port>/s/<reviewId>/...   ->   http://127.0.0.1:<session-port>/...
+ *
+ * so a single port (and a single tailscale serve mapping) can front every
+ * live session. The inbox already runs this way; the gateway extends it to
+ * review/annotate sessions without touching their per-process servers.
+ *
+ * Usage:
+ *   PLANNOTATOR_GATEWAY_PORT=19432 bun apps/gateway/index.ts
+ *
+ * Then expose only this port (e.g. via `tailscale serve`) and open
+ *   https://<host>:<port>/s/<pn-xxxxxx>/
+ */
+
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+
+const PORT = Number(process.env.PLANNOTATOR_GATEWAY_PORT ?? 19432);
+const SESSIONS_DIR = join(homedir(), ".plannotator", "sessions");
+
+interface SessionRecord {
+  pid: number;
+  port: number;
+  url: string;
+  mode: string;
+  project?: string;
+  reviewId?: string;
+}
+
+function readSessions(): SessionRecord[] {
+  const out: SessionRecord[] = [];
+  let entries: string[];
+  try {
+    entries = readdirSync(SESSIONS_DIR);
+  } catch {
+    return out;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const raw = readFileSync(join(SESSIONS_DIR, name), "utf8");
+      const rec = JSON.parse(raw) as SessionRecord;
+      if (typeof rec.port === "number" && rec.port > 0) out.push(rec);
+    } catch {
+      // ignore stale/corrupt entries
+    }
+  }
+  return out;
+}
+
+function findSession(id: string): SessionRecord | undefined {
+  return readSessions().find((s) => s.reviewId === id || String(s.pid) === id);
+}
+
+function isAlive(rec: SessionRecord): boolean {
+  try {
+    process.kill(rec.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function proxy(req: Request, targetPort: number, pathname: string): Promise<Response> {
+  const url = new URL(req.url);
+  const upstream = `http://127.0.0.1:${targetPort}${pathname}${url.search}`;
+  const headers = new Headers(req.headers);
+  headers.set("host", `127.0.0.1:${targetPort}`);
+  const init: RequestInit = { method: req.method, headers, redirect: "manual" };
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    init.body = req.body;
+    // @ts-expect-error duplex needed for streaming bodies
+    init.duplex = "half";
+  }
+  const res = await fetch(upstream, init);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
+}
+
+const server = Bun.serve({
+  port: PORT,
+  hostname: "127.0.0.1",
+  async fetch(req) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (path === "/" || path === "/index.html") {
+      const sessions = readSessions().filter(isAlive);
+      const links = sessions
+        .map((s) => `<li><a href="/s/${s.reviewId ?? s.pid}/">${s.reviewId ?? s.pid}</a> — ${s.mode} · ${s.project ?? ""} · ${s.target ?? ""}</li>`)
+        .join("");
+      const html = `<!doctype html><html><head><title>Plannotator gateway</title></head><body><h1>Plannotator gateway</h1><p>One port, many sessions.</p><ul>${links}</ul></body></html>`;
+      return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+
+    const match = path.match(/^\/s\/([^/]+)(\/.*)?$/);
+    if (match) {
+      const id = decodeURIComponent(match[1]);
+      const rest = match[2] ?? "/";
+      const rec = findSession(id);
+      if (!rec || !isAlive(rec)) {
+        return new Response("session not found or no longer running", { status: 404 });
+      }
+      try {
+        return await proxy(req, rec.port, rest);
+      } catch (err) {
+        return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
+      }
+    }
+
+    return new Response("not found", { status: 404 });
+  },
+});
+
+console.error(`[plannotator-gateway] listening on http://127.0.0.1:${server.port}`);
+console.error(`[plannotator-gateway] sessions dir: ${SESSIONS_DIR}`);
+console.error(`[plannotator-gateway] open http://127.0.0.1:${server.port}/ for the index`);
