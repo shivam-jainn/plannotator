@@ -105,14 +105,23 @@ const server = Bun.serve({
 
     if (path === "/" || path === "/index.html") {
       const sessions = readSessions().filter(isAlive);
+      const host = (req.headers.get("host") ?? "").split(":")[0] || "127.0.0.1";
       const links = sessions
-        .map((s) => `<li><a href="/s/${s.reviewId ?? s.pid}/">${s.reviewId ?? s.pid}</a> — ${s.mode} · ${s.project ?? ""} · ${s.target ?? ""}</li>`)
+        .map((s) => {
+          // Sessions published over tailscale serve on the same port number
+          // over HTTPS; fall back to the gateway-proxied path otherwise.
+          const href = s.url && /^https?:/.test(s.url) && !s.url.includes("localhost")
+            ? s.url
+            : (host !== "127.0.0.1" ? `https://${host}:${s.port}/` : `/s/${s.reviewId ?? s.pid}/`);
+          return `<li><a href="${href}">${s.reviewId ?? s.pid}</a> — ${s.mode} · ${s.project ?? ""} · ${s.target ?? ""}</li>`;
+        })
         .join("");
       const html = `<!doctype html><html><head><title>Plannotator gateway</title></head><body><h1>Plannotator gateway</h1><p>One port, many sessions.</p><ul>${links}</ul></body></html>`;
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
 
-    const match = path.match(/^\/s\/([^/]+)(\/.*)?$/);
+    // Direct, path-prefixed access: /s/<id>/...
+    let match = path.match(/^\/s\/([^/]+)(\/.*)?$/);
     if (match) {
       const id = decodeURIComponent(match[1]);
       const rest = match[2] ?? "/";
@@ -124,6 +133,22 @@ const server = Bun.serve({
         return await proxy(req, rec.port, rest);
       } catch (err) {
         return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
+      }
+    }
+
+    // The UI uses absolute paths (/api/..., /assets/...). Route those based on
+    // the Referer, which carries the /s/<id>/ prefix of the page that made
+    // the request, so a single port can still front many sessions.
+    const referer = req.headers.get("referer");
+    const refMatch = referer?.match(/\/s\/([^/]+)\//);
+    if (refMatch) {
+      const rec = findSession(decodeURIComponent(refMatch[1]));
+      if (rec && isAlive(rec)) {
+        try {
+          return await proxy(req, rec.port, path);
+        } catch (err) {
+          return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
+        }
       }
     }
 
