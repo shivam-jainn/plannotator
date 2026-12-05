@@ -2902,6 +2902,12 @@ export function resolveSessionTailscale(
   if (v === "0" || v === "false" || v === "off" || v === "disabled") return { on: false, source: "env" };
   const fromConfig = parseConfigBoolean(config.tailscale);
   if (fromConfig !== undefined) return { on: fromConfig, source: "config" };
+  // When driven by Paseo (a phone or another device reaching this Mac over
+  // the tailnet), publish review/annotate sessions over the tailnet by
+  // default so the device in hand can open them; a local run keeps its
+  // loopback + browser behavior. Opt out with PLANNOTATOR_TAILSCALE=0 or
+  // config.json "tailscale": false.
+  if (env.PASEO_AGENT_ID) return { on: true, source: "default" };
   return { on: false, source: "default" };
 }
 
