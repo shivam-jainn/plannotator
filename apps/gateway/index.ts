@@ -1,22 +1,16 @@
 /**
  * Plannotator session gateway: one port, many sessions.
  *
- * Instead of every review/annotate session binding its own port and publishing
- * its own tailscale mapping, sessions stay on loopback and register themselves
- * in ~/.plannotator/sessions/<pid>.json (which plannotator already writes).
- * This gateway reads that registry and proxies
+ * Sessions stay on loopback and register in ~/.plannotator/sessions/<pid>.json.
+ * This gateway fronts them all on a single port so there is one external
+ * (tailnet) surface instead of one port per session:
  *
- *   http://<gateway>:<port>/s/<reviewId>/...   ->   http://127.0.0.1:<session-port>/...
+ *   /s/<id>/...  ->  session (sets a cookie, then serves at /)
+ *   /, /api/..., /assets/...  ->  the session named by the cookie or Referer
  *
- * so a single port (and a single tailscale serve mapping) can front every
- * live session. The inbox already runs this way; the gateway extends it to
- * review/annotate sessions without touching their per-process servers.
- *
- * Usage:
- *   PLANNOTATOR_GATEWAY_PORT=19432 bun apps/gateway/index.ts
- *
- * Then expose only this port (e.g. via `tailscale serve`) and open
- *   https://<host>:<port>/s/<pn-xxxxxx>/
+ * The cookie lets the SPA render at its expected root path (/) while every
+ * request is still routed to the right session, so a single port serves many
+ * sessions without the SPA needing a base path.
  */
 
 import { readdirSync, readFileSync } from "node:fs";
@@ -25,6 +19,7 @@ import { homedir } from "node:os";
 
 const PORT = Number(process.env.PLANNOTATOR_GATEWAY_PORT ?? 19432);
 const SESSIONS_DIR = join(homedir(), ".plannotator", "sessions");
+const COOKIE = "pn_session";
 
 interface SessionRecord {
   pid: number;
@@ -33,6 +28,7 @@ interface SessionRecord {
   mode: string;
   project?: string;
   reviewId?: string;
+  target?: string;
 }
 
 function readSessions(): SessionRecord[] {
@@ -69,6 +65,38 @@ function isAlive(rec: SessionRecord): boolean {
   }
 }
 
+function cookieValue(req: Request, name: string): string | null {
+  const raw = req.headers.get("cookie") ?? "";
+  for (const part of raw.split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(v.join("="));
+  }
+  return null;
+}
+
+function resolveSession(req: Request, path: string): SessionRecord | undefined {
+  // 1. explicit path prefix
+  const m = path.match(/^\/s\/([^/]+)/);
+  if (m) {
+    const rec = findSession(decodeURIComponent(m[1]));
+    if (rec && isAlive(rec)) return rec;
+  }
+  // 2. cookie
+  const c = cookieValue(req, COOKIE);
+  if (c) {
+    const rec = findSession(c);
+    if (rec && isAlive(rec)) return rec;
+  }
+  // 3. referer
+  const ref = req.headers.get("referer");
+  const rm = ref?.match(/\/s\/([^/]+)/);
+  if (rm) {
+    const rec = findSession(decodeURIComponent(rm[1]));
+    if (rec && isAlive(rec)) return rec;
+  }
+  return undefined;
+}
+
 async function proxy(req: Request, targetPort: number, pathname: string): Promise<Response> {
   const url = new URL(req.url);
   const upstream = `http://127.0.0.1:${targetPort}${pathname}${url.search}`;
@@ -84,12 +112,11 @@ async function proxy(req: Request, targetPort: number, pathname: string): Promis
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
 }
 
-// Publish over the tailnet if tailscale is available, so the phone can reach
-// the single port without a separate setup step. Best-effort: a missing or
-// stopped tailscale just leaves the gateway loopback-only.
+// Publish over the tailnet if tailscale is available.
 try {
   const { spawnSync } = await import("node:child_process");
-  const tailscaleBin = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"].find((p) => { try { require("node:fs").accessSync(p); return true; } catch { return false; } }) ?? "tailscale";
+  const { accessSync } = await import("node:fs");
+  const tailscaleBin = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"].find((p) => { try { accessSync(p); return true; } catch { return false; } }) ?? "tailscale";
   const r = spawnSync(tailscaleBin, ["serve", "--bg", String(PORT)], { stdio: "ignore" });
   if (r.status === 0) console.error(`[plannotator-gateway] published over tailnet (tailscale serve)`);
 } catch {
@@ -103,52 +130,49 @@ const server = Bun.serve({
     const url = new URL(req.url);
     const path = url.pathname;
 
+    // Index page
     if (path === "/" || path === "/index.html") {
+      // If a session cookie is set, proxy the root to that session (SPA at /)
+      const rec = resolveSession(req, path);
+      if (rec) {
+        try {
+          return await proxy(req, rec.port, "/");
+        } catch (err) {
+          return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
+        }
+      }
       const sessions = readSessions().filter(isAlive);
       const host = (req.headers.get("host") ?? "").split(":")[0] || "127.0.0.1";
       const links = sessions
         .map((s) => {
-          // Sessions published over tailscale serve on the same port number
-          // over HTTPS; fall back to the gateway-proxied path otherwise.
-          const href = s.url && /^https?:/.test(s.url) && !s.url.includes("localhost")
-            ? s.url
-            : (host !== "127.0.0.1" ? `https://${host}:${s.port}/` : `/s/${s.reviewId ?? s.pid}/`);
-          return `<li><a href="${href}">${s.reviewId ?? s.pid}</a> — ${s.mode} · ${s.project ?? ""} · ${s.target ?? ""}</li>`;
+          const id = s.reviewId ?? String(s.pid);
+          return `<li><a href="/s/${id}/">${id}</a> — ${s.mode} · ${s.project ?? ""} · ${s.target ?? ""}</li>`;
         })
         .join("");
       const html = `<!doctype html><html><head><title>Plannotator gateway</title></head><body><h1>Plannotator gateway</h1><p>One port, many sessions.</p><ul>${links}</ul></body></html>`;
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
 
-    // Direct, path-prefixed access: /s/<id>/...
-    let match = path.match(/^\/s\/([^/]+)(\/.*)?$/);
-    if (match) {
-      const id = decodeURIComponent(match[1]);
-      const rest = match[2] ?? "/";
+    // Select a session: set cookie and redirect to /
+    const sel = path.match(/^\/s\/([^/]+)\/?$/);
+    if (sel) {
+      const id = decodeURIComponent(sel[1]);
       const rec = findSession(id);
       if (!rec || !isAlive(rec)) {
         return new Response("session not found or no longer running", { status: 404 });
       }
-      try {
-        return await proxy(req, rec.port, rest);
-      } catch (err) {
-        return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
-      }
+      const headers = new Headers({ location: "/" });
+      headers.append("set-cookie", `${COOKIE}=${encodeURIComponent(id)}; Path=/; SameSite=Lax`);
+      return new Response(null, { status: 302, headers });
     }
 
-    // The UI uses absolute paths (/api/..., /assets/...). Route those based on
-    // the Referer, which carries the /s/<id>/ prefix of the page that made
-    // the request, so a single port can still front many sessions.
-    const referer = req.headers.get("referer");
-    const refMatch = referer?.match(/\/s\/([^/]+)\//);
-    if (refMatch) {
-      const rec = findSession(decodeURIComponent(refMatch[1]));
-      if (rec && isAlive(rec)) {
-        try {
-          return await proxy(req, rec.port, path);
-        } catch (err) {
-          return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
-        }
+    // Everything else: proxy to the resolved session
+    const rec = resolveSession(req, path);
+    if (rec) {
+      try {
+        return await proxy(req, rec.port, path);
+      } catch (err) {
+        return new Response(`upstream error: ${err instanceof Error ? err.message : String(err)}`, { status: 502 });
       }
     }
 
