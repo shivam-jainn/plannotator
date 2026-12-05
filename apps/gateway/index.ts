@@ -84,6 +84,18 @@ async function proxy(req: Request, targetPort: number, pathname: string): Promis
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
 }
 
+// Publish over the tailnet if tailscale is available, so the phone can reach
+// the single port without a separate setup step. Best-effort: a missing or
+// stopped tailscale just leaves the gateway loopback-only.
+try {
+  const { spawnSync } = await import("node:child_process");
+  const tailscaleBin = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"].find((p) => { try { require("node:fs").accessSync(p); return true; } catch { return false; } }) ?? "tailscale";
+  const r = spawnSync(tailscaleBin, ["serve", "--bg", String(PORT)], { stdio: "ignore" });
+  if (r.status === 0) console.error(`[plannotator-gateway] published over tailnet (tailscale serve)`);
+} catch {
+  // tailscale not on PATH; loopback-only
+}
+
 const server = Bun.serve({
   port: PORT,
   hostname: "127.0.0.1",
