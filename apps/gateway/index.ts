@@ -109,7 +109,9 @@ async function proxy(req: Request, targetPort: number, pathname: string): Promis
     init.duplex = "half";
   }
   const res = await fetch(upstream, init);
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  const body = await res.arrayBuffer();
+  const outHeaders = new Headers(res.headers);
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: outHeaders });
 }
 
 // Publish over the tailnet if tailscale is available.
